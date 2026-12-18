@@ -12,7 +12,7 @@
  * @module necrologist-horde-sync
  */
 
-import { MODULE_ID, log, logError, canModifyActor } from "./utils.js";
+import { MODULE_ID, log, logError, canModifyActor, isDesignatedClient } from "./utils.js";
 import { findLinkedSummoner, findLinkedHordes, getSyncOptions } from "./effects.js";
 import {
   syncingActors,
@@ -36,9 +36,8 @@ const debounceTimers = new Map();
 /**
  * Debounced sync handler
  * @param {Actor} actor - The actor that changed
- * @param {Object} changes - The changes made
  */
-function debouncedSync(actor, changes) {
+function debouncedSync(actor) {
   if (syncingActors.has(actor.id)) {
     log("Actor already syncing, skipping debounced sync");
     return;
@@ -52,7 +51,7 @@ function debouncedSync(actor, changes) {
 
   debounceTimers.set(actor.id, setTimeout(() => {
     debounceTimers.delete(actor.id);
-    handleActorUpdate(actor, changes);
+    handleActorUpdate(actor).catch((e) => logError("Sync failed:", e));
   }, debounceMs));
 }
 
@@ -63,16 +62,17 @@ function debouncedSync(actor, changes) {
 function triggerSyncFromSummoner(actor) {
   const linkedHordes = findLinkedHordes(actor);
   if (linkedHordes.length > 0) {
-    debouncedSync(actor, {});
+    debouncedSync(actor);
   }
 }
 
 /**
- * Handle actor updates and trigger appropriate sync
+ * Handle actor updates and trigger appropriate sync.
+ * Compares HP directly instead of reading the update diff: the debounce keeps
+ * only the last update, which may not be the one that changed HP.
  * @param {Actor} actor - The actor that changed
- * @param {Object} changes - The changes made
  */
-async function handleActorUpdate(actor, changes) {
+async function handleActorUpdate(actor) {
   const linkedHordes = findLinkedHordes(actor);
   if (linkedHordes.length > 0) {
     if (!canModifyActor(actor)) return;
@@ -85,9 +85,12 @@ async function handleActorUpdate(actor, changes) {
   }
 
   const summonerId = findLinkedSummoner(actor);
-  if (summonerId && changes?.system?.attributes?.hp !== undefined) {
-    const summoner = game.actors.get(summonerId);
-    if (summoner && canModifyActor(summoner)) {
+  if (!summonerId) return;
+  const summoner = game.actors.get(summonerId);
+  const hp = actor.system.attributes?.hp;
+  const shp = summoner?.system.attributes?.hp;
+  if (hp && shp && (hp.value !== shp.value || hp.temp !== shp.temp)) {
+    if (canModifyActor(summoner)) {
       log(`Horde "${actor.name}" HP changed, syncing to summoner`);
       await syncHordeToSummoner(actor, summoner);
     }
@@ -130,7 +133,7 @@ function registerHooks() {
       const isSummoner = findLinkedHordes(actor).length > 0;
 
       if (isHorde || isSummoner) {
-        debouncedSync(actor, changes);
+        debouncedSync(actor);
       }
     } catch (error) {
       logError("Error in updateActor hook:", error);
@@ -248,5 +251,5 @@ Hooks.once("ready", () => {
   console.log(`[${MODULE_ID}] Ready`);
   registerHooks();
   exposeApi();
-  performInitialSync();
+  if (isDesignatedClient()) performInitialSync();
 });

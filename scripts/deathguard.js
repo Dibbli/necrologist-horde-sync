@@ -1,293 +1,162 @@
 /**
- * Deathguard: allies sharing the horde's space become Concealed.
+ * Deathguard: allies sharing the horde's space get Deathguard's Veil (Concealed).
  *
  * The PF2e Aura RE cannot express "shared-square only" (radius 0 still bleeds
- * 5 ft cardinally). This module drives the rule from token-position hooks,
- * keyed off a flag on the existing `necrologist-bond` effect — so the hot path
- * never scans feats.
+ * 5 ft cardinally), and a token-attached Region only tests the other token's
+ * center, so a Large ally overlapping one horde square would be missed.
+ * Instead the active GM reconciles the whole active scene on every relevant
+ * change: compute who should hold a Veil, then add or remove grants to match.
+ *
+ * Foundry v13+ splits a multi-waypoint drag into one token update per
+ * checkpoint, so events arrive in bursts. Runs are queued per scene and each
+ * run reads current state, so the last run always matches the final positions.
  *
  * @module deathguard
  */
 
 import {
   MODULE_ID,
+  EFFECT_SLUG,
   DEATHGUARD_FEAT_SLUG,
-  DEATHGUARD_FLAG,
   DEATHGUARD_SOURCE_FLAG,
   DEATHGUARD_EFFECT_UUID_DEFAULT,
   log,
   logError,
-  canModifyActor,
+  isActiveGM,
+  isDesignatedClient,
 } from "./utils.js";
 import {
-  findBondEffect,
   findLinkedHordes,
-  findLinkedSummoner,
   getDeathguardFlag,
   hasDeathguardFeat,
   setDeathguardFlag,
 } from "./effects.js";
 
 const SETTING_EFFECT_UUID = "deathguardEffectUuid";
+const GEOMETRY_KEYS = ["x", "y", "width", "height", "level"];
 
-/** @type {Map<string, Set<string>>} sceneId -> Set<tokenId> for deathguard hordes */
-const sceneCache = new Map();
-
-/** @type {Map<string, number>} per-scene debounce timers */
-const sceneDebounce = new Map();
+/** @type {Map<string, Promise<void>>} sceneId -> tail of the reconcile queue */
+const queues = new Map();
+/** @type {Set<string>} scenes with a run queued but not yet started */
+const queued = new Set();
 
 function getEffectUuid() {
-  try {
-    return game.settings.get(MODULE_ID, SETTING_EFFECT_UUID) || DEATHGUARD_EFFECT_UUID_DEFAULT;
-  } catch {
-    return DEATHGUARD_EFFECT_UUID_DEFAULT;
+  return game.settings.get(MODULE_ID, SETTING_EFFECT_UUID) || DEATHGUARD_EFFECT_UUID_DEFAULT;
+}
+
+/**
+ * Grid cells a token covers. Reads `_source`: prepared x/y are animated in
+ * v13+ and lag behind the destination while the token is still moving.
+ * @param {TokenDocument} token
+ * @returns {Set<string>}
+ */
+function occupiedCells(token) {
+  const size = token.parent.grid.size;
+  const { x, y, width, height } = token._source;
+  const gx = Math.round(x / size);
+  const gy = Math.round(y / size);
+  const cells = new Set();
+  for (let dx = 0; dx < Math.max(1, Math.round(width)); dx++) {
+    for (let dy = 0; dy < Math.max(1, Math.round(height)); dy++) cells.add(`${gx + dx},${gy + dy}`);
   }
+  return cells;
 }
 
-/**
- * Resolve the effective position/size of a token, preferring fields from a
- * pending `changes` object over the document's current state. Foundry v13/v14
- * fires `updateToken` with the destination in `changes` while `tokenDoc.x/y`
- * may still reflect the pre-move position until the movement settles, so
- * reading off the doc alone causes "fires on the wrong edge of movement".
- * @param {TokenDocument} tokenDoc
- * @param {Object} [changes]
- * @returns {{x:number,y:number,w:number,h:number}}
- */
-function effectiveDims(tokenDoc, changes) {
-  const c = changes ?? {};
-  return {
-    x: c.x ?? tokenDoc.x,
-    y: c.y ?? tokenDoc.y,
-    w: c.width ?? tokenDoc.width,
-    h: c.height ?? tokenDoc.height,
-  };
-}
-
-/**
- * @param {{x:number,y:number,w:number,h:number}} dims
- * @returns {Set<string>} grid-cell keys "gx,gy"
- */
-function getOccupiedSquares(dims) {
-  const grid = canvas?.grid;
-  if (!grid?.size) return new Set();
-  const gx = Math.round(dims.x / grid.size);
-  const gy = Math.round(dims.y / grid.size);
-  const w = Math.max(1, Math.round(dims.w));
-  const h = Math.max(1, Math.round(dims.h));
-  const out = new Set();
-  for (let dx = 0; dx < w; dx++) {
-    for (let dy = 0; dy < h; dy++) out.add(`${gx + dx},${gy + dy}`);
-  }
-  return out;
-}
-
-/**
- * Pixel-rect AABB overlap.
- * @param {{x:number,y:number,w:number,h:number}} a
- * @param {{x:number,y:number,w:number,h:number}} b
- */
-function aabbOverlap(a, b) {
-  const g = canvas.grid.size;
-  const ax2 = a.x + a.w * g;
-  const ay2 = a.y + a.h * g;
-  const bx2 = b.x + b.w * g;
-  const by2 = b.y + b.h * g;
-  return a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y;
-}
-
-function setsOverlap(a, b) {
-  for (const v of a) if (b.has(v)) return true;
+function sharesSpace(a, b) {
+  if (a._source.level !== b._source.level) return false;
+  const cells = occupiedCells(a);
+  for (const c of occupiedCells(b)) if (cells.has(c)) return true;
   return false;
 }
 
 function isAlly(hordeActor, otherActor) {
-  if (!hordeActor || !otherActor || hordeActor === otherActor) return false;
+  if (hordeActor === otherActor) return false;
   if (typeof hordeActor.isAllyOf === "function") return hordeActor.isAllyOf(otherActor);
-  return hordeActor.alliance && hordeActor.alliance === otherActor.alliance;
+  return !!hordeActor.alliance && hordeActor.alliance === otherActor.alliance;
 }
 
-function findGrantedEffect(actor, hordeActorId) {
-  return actor.itemTypes.effect.find(
-    (e) => e.getFlag(MODULE_ID, DEATHGUARD_SOURCE_FLAG) === hordeActorId
-  );
-}
-
-async function ensureEffect(actor, hordeActorId) {
-  if (findGrantedEffect(actor, hordeActorId)) return;
-  const uuid = getEffectUuid();
-  const source = await fromUuid(uuid);
-  if (!source) {
-    logError(`Deathguard effect not found at UUID: ${uuid}`);
-    return;
-  }
-  const data = source.toObject();
-  data.flags = data.flags || {};
-  data.flags[MODULE_ID] = {
-    ...(data.flags[MODULE_ID] || {}),
-    [DEATHGUARD_SOURCE_FLAG]: hordeActorId,
-  };
-  await actor.createEmbeddedDocuments("Item", [data]);
-  log(`Deathguard: applied concealed to "${actor.name}" from horde ${hordeActorId}`);
-}
-
-async function removeEffect(actor, hordeActorId) {
-  const existing = findGrantedEffect(actor, hordeActorId);
-  if (!existing) return;
-  await actor.deleteEmbeddedDocuments("Item", [existing.id]);
-  log(`Deathguard: removed concealed from "${actor.name}" (horde ${hordeActorId})`);
+function grantsOf(actor) {
+  return actor.itemTypes.effect.filter((e) => e.getFlag(MODULE_ID, DEATHGUARD_SOURCE_FLAG));
 }
 
 /**
- * Build the cached set of deathguard horde token ids for a scene.
+ * Make Veil grants match token positions in one scene.
+ * World actors that hold a grant but have no token here are included, so a
+ * grant left over from an earlier scene is removed.
  * @param {Scene} scene
  */
-function buildSceneCache(scene) {
-  const set = new Set();
-  for (const t of scene.tokens) {
-    if (t.actor && getDeathguardFlag(t.actor)) set.add(t.id);
+export async function reconcileScene(scene) {
+  const tokens = scene.tokens.filter((t) => t.actor);
+  const hordes = tokens.filter((t) => getDeathguardFlag(t.actor));
+
+  /** @type {Map<string, {actor: Actor, want: Set<string>}>} keyed by actor uuid */
+  const targets = new Map();
+  for (const actor of game.actors) {
+    if (grantsOf(actor).length) targets.set(actor.uuid, { actor, want: new Set() });
   }
-  sceneCache.set(scene.id, set);
-  return set;
-}
+  for (const t of tokens) {
+    const entry = targets.get(t.actor.uuid) ?? { actor: t.actor, want: new Set() };
+    targets.set(t.actor.uuid, entry);
+    for (const h of hordes) {
+      if (h !== t && isAlly(h.actor, t.actor) && sharesSpace(h, t)) entry.want.add(h.actor.id);
+    }
+  }
 
-function getCache(scene) {
-  if (!scene) return new Set();
-  return sceneCache.get(scene.id) ?? buildSceneCache(scene);
-}
+  let source = null;
+  for (const { actor, want } of targets.values()) {
+    const have = grantsOf(actor);
+    const toDelete = have
+      .filter((e) => !want.has(e.getFlag(MODULE_ID, DEATHGUARD_SOURCE_FLAG)))
+      .map((e) => e.id);
+    const haveIds = new Set(have.map((e) => e.getFlag(MODULE_ID, DEATHGUARD_SOURCE_FLAG)));
+    const toCreate = [...want].filter((id) => !haveIds.has(id));
 
-function invalidateScene(scene) {
-  if (!scene) return;
-  sceneCache.delete(scene.id);
+    if (toDelete.length) {
+      await actor.deleteEmbeddedDocuments("Item", toDelete);
+      log(`Deathguard: removed ${toDelete.length} veil(s) from "${actor.name}"`);
+    }
+    if (!toCreate.length) continue;
+    source ??= await fromUuid(getEffectUuid());
+    if (!source) {
+      logError(`Deathguard effect not found at UUID: ${getEffectUuid()}`);
+      return;
+    }
+    const data = toCreate.map((hordeId) => {
+      const d = source.toObject();
+      foundry.utils.setProperty(d, `flags.${MODULE_ID}.${DEATHGUARD_SOURCE_FLAG}`, hordeId);
+      return d;
+    });
+    await actor.createEmbeddedDocuments("Item", data);
+    log(`Deathguard: veiled "${actor.name}" from horde(s) ${toCreate.join(", ")}`);
+  }
 }
 
 /**
- * Evaluate overlap between a horde token and a candidate ally token.
- * Callers supply already-resolved dims so the moving side can pass its
- * destination instead of the document's stale x/y.
- * @param {TokenDocument} hordeTok
- * @param {TokenDocument} otherTok
- * @param {{x:number,y:number,w:number,h:number}} hordeDims
- * @param {{x:number,y:number,w:number,h:number}} otherDims
- * @returns {Promise<void>}
+ * Queue a reconcile of the active scene. At most one run waits behind the
+ * current one; it reads state when it starts, so bursts collapse into it.
  */
-async function evaluatePair(hordeTok, otherTok, hordeDims, otherDims) {
-  const hordeActor = hordeTok.actor;
-  const otherActor = otherTok.actor;
-  if (!hordeActor || !otherActor) return;
-  if (!isAlly(hordeActor, otherActor)) return;
-  if (!canModifyActor(otherActor)) return;
-
-  let overlapping = aabbOverlap(hordeDims, otherDims);
-  if (overlapping) {
-    overlapping = setsOverlap(getOccupiedSquares(hordeDims), getOccupiedSquares(otherDims));
-  }
-
-  if (overlapping) await ensureEffect(otherActor, hordeActor.id);
-  else if (findGrantedEffect(otherActor, hordeActor.id)) {
-    await removeEffect(otherActor, hordeActor.id);
-  }
-}
-
-/**
- * Re-evaluate everything in a scene from scratch (used on scene load / cache flush).
- * @param {Scene} scene
- */
-async function recomputeScene(scene) {
-  if (!scene || !game.user?.isGM) return;
-  const cache = getCache(scene);
-  if (cache.size === 0) {
-    // Best-effort cleanup: drop any stale grants whose source horde is no longer present.
-    for (const t of scene.tokens) {
-      if (!t.actor) continue;
-      for (const eff of t.actor.itemTypes.effect) {
-        const src = eff.getFlag(MODULE_ID, DEATHGUARD_SOURCE_FLAG);
-        if (src && !scene.tokens.some((tt) => tt.actor?.id === src)) {
-          if (canModifyActor(t.actor)) {
-            await t.actor.deleteEmbeddedDocuments("Item", [eff.id]);
-          }
-        }
-      }
-    }
-    return;
-  }
-  const hordeTokens = [];
-  for (const id of cache) {
-    const t = scene.tokens.get(id);
-    if (t) hordeTokens.push(t);
-  }
-  for (const ht of hordeTokens) {
-    const hDims = effectiveDims(ht);
-    for (const ot of scene.tokens) {
-      if (ot.id === ht.id) continue;
-      await evaluatePair(ht, ot, hDims, effectiveDims(ot));
-    }
-  }
-}
-
-function scheduleRecompute(scene) {
-  if (!scene) return;
-  const id = scene.id;
-  if (sceneDebounce.has(id)) clearTimeout(sceneDebounce.get(id));
-  sceneDebounce.set(
-    id,
-    setTimeout(() => {
-      sceneDebounce.delete(id);
-      recomputeScene(scene).catch((e) => logError("Deathguard recompute failed:", e));
-    }, 100)
-  );
-}
-
-/**
- * Hot path: a single token just changed position/size.
- * @param {TokenDocument} tokenDoc
- * @param {Object} [changes] - the pending update; we merge x/y/width/height
- *   from it onto the doc so geometry uses the destination, not the stale doc.
- */
-async function onTokenMoved(tokenDoc, changes) {
-  const scene = tokenDoc.parent;
-  if (!scene || !game.user?.isGM) return;
-  const cache = getCache(scene);
-  if (cache.size === 0) return;
-
-  const movedDims = effectiveDims(tokenDoc, changes);
-
-  if (cache.has(tokenDoc.id)) {
-    for (const ot of scene.tokens) {
-      if (ot.id === tokenDoc.id) continue;
-      await evaluatePair(tokenDoc, ot, movedDims, effectiveDims(ot));
-    }
-  } else {
-    for (const id of cache) {
-      const ht = scene.tokens.get(id);
-      if (!ht) continue;
-      await evaluatePair(ht, tokenDoc, effectiveDims(ht), movedDims);
-    }
-  }
+function scheduleReconcile() {
+  // ponytail: active scene only; a party split across scenes needs per-scene runs and per-scene grant ownership
+  const scene = game.scenes.active;
+  if (!scene || !isActiveGM()) return;
+  if (queued.has(scene.id)) return;
+  queued.add(scene.id);
+  const tail = (queues.get(scene.id) ?? Promise.resolve()).then(() => {
+    queued.delete(scene.id);
+    return reconcileScene(scene);
+  }).catch((e) => logError("Deathguard reconcile failed:", e));
+  queues.set(scene.id, tail);
 }
 
 /**
  * Push the deathguard flag onto every horde linked to a summoner.
+ * The bond-effect update it causes triggers a reconcile.
  * @param {Actor} summoner
  */
 export async function syncDeathguardFlag(summoner) {
-  if (!summoner) return;
-  const hordes = findLinkedHordes(summoner);
-  if (!hordes.length) return;
   const value = hasDeathguardFeat(summoner);
-  let changed = false;
-  for (const horde of hordes) {
-    if (!canModifyActor(horde)) continue;
-    const wrote = await setDeathguardFlag(horde, value);
-    if (wrote) changed = true;
-  }
-  if (changed) {
-    for (const scene of game.scenes) {
-      if (scene.tokens.some((t) => hordes.some((h) => h.id === t.actor?.id))) {
-        invalidateScene(scene);
-        if (scene === canvas?.scene) scheduleRecompute(scene);
-      }
-    }
+  for (const horde of findLinkedHordes(summoner)) {
+    if (horde.isOwner) await setDeathguardFlag(horde, value);
   }
 }
 
@@ -295,7 +164,7 @@ function registerSettings() {
   game.settings.register(MODULE_ID, SETTING_EFFECT_UUID, {
     name: "Deathguard Effect UUID",
     hint:
-      "UUID of the effect granted to allies sharing the horde's space. Default is the Spirit Shroud effect bundled with this module.",
+      "UUID of the effect granted to allies sharing the horde's space. Default is the Deathguard's Veil effect bundled with this module.",
     scope: "world",
     config: true,
     type: String,
@@ -304,89 +173,55 @@ function registerSettings() {
 }
 
 function registerHooks() {
-  Hooks.on("updateToken", (tokenDoc, changes, _options, _userId) => {
-    try {
-      // Process on the designated GM client regardless of who moved the token.
-      // Gating on the initiating user (userId === game.user.id) made player
-      // moves invisible: the player client bailed at the isGM check in
-      // onTokenMoved, and the GM client bailed here — so only GM-initiated
-      // moves were ever evaluated.
-      if (game.user !== game.users?.activeGM) return;
-      if (!("x" in changes || "y" in changes || "width" in changes || "height" in changes)) return;
-      onTokenMoved(tokenDoc, changes).catch((e) => logError("onTokenMoved:", e));
-    } catch (e) {
-      logError("updateToken hook:", e);
-    }
+  Hooks.on("updateToken", (tokenDoc, changes) => {
+    if (tokenDoc.parent !== game.scenes.active) return;
+    if (GEOMETRY_KEYS.some((k) => k in changes)) scheduleReconcile();
   });
-
   Hooks.on("createToken", (tokenDoc) => {
-    invalidateScene(tokenDoc.parent);
-    scheduleRecompute(tokenDoc.parent);
+    if (tokenDoc.parent === game.scenes.active) scheduleReconcile();
   });
   Hooks.on("deleteToken", (tokenDoc) => {
-    invalidateScene(tokenDoc.parent);
-    scheduleRecompute(tokenDoc.parent);
+    if (tokenDoc.parent === game.scenes.active) scheduleReconcile();
+  });
+  Hooks.on("updateScene", (scene, changes) => {
+    if (changes.active) scheduleReconcile();
   });
 
-  // Bond effect changes (deathguard flag flip, or bond add/remove) → invalidate cache
+  // Bond effect add/remove or deathguard flag flip
   const onBondChange = (item) => {
-    try {
-      if (item?.type !== "effect") return;
-      if (item.slug !== "necrologist-bond") return;
-      const actor = item.parent;
-      if (!actor) return;
-      for (const scene of game.scenes) {
-        if (scene.tokens.some((t) => t.actor?.id === actor.id)) {
-          invalidateScene(scene);
-          if (scene === canvas?.scene) scheduleRecompute(scene);
-        }
-      }
-    } catch (e) {
-      logError("bond-change hook:", e);
-    }
+    if (item.type === "effect" && item.slug === EFFECT_SLUG) scheduleReconcile();
   };
   Hooks.on("createItem", onBondChange);
   Hooks.on("updateItem", onBondChange);
   Hooks.on("deleteItem", onBondChange);
 
-  // Summoner feat add/remove for Deathguard → push flag to linked hordes
-  const onFeatChange = (item) => {
-    try {
-      if (item?.type !== "feat") return;
-      if (item.slug !== DEATHGUARD_FEAT_SLUG) return;
-      const actor = item.parent;
-      if (!actor) return;
-      // Only act if this actor is a known summoner (has linked hordes)
-      if (findLinkedHordes(actor).length === 0) return;
-      syncDeathguardFlag(actor).catch((e) => logError("syncDeathguardFlag:", e));
-    } catch (e) {
-      logError("feat-change hook:", e);
-    }
+  // Summoner gains or loses the Deathguard feat: push the flag to linked hordes
+  const onFeatChange = (item, _options, userId) => {
+    if (userId !== game.user.id) return;
+    if (item.type !== "feat" || item.slug !== DEATHGUARD_FEAT_SLUG) return;
+    if (item.parent?.documentName !== "Actor") return;
+    syncDeathguardFlag(item.parent).catch((e) => logError("syncDeathguardFlag:", e));
   };
   Hooks.on("createItem", onFeatChange);
   Hooks.on("deleteItem", onFeatChange);
-
-  Hooks.on("canvasReady", () => {
-    invalidateScene(canvas.scene);
-    scheduleRecompute(canvas.scene);
-  });
-
-  log("Deathguard hooks registered");
 }
 
 /**
- * Init entry point — call from main `init` hook.
+ * Init entry point: call from main `init` hook.
  */
 export function initDeathguard() {
   registerSettings();
-  Hooks.once("ready", () => {
+  Hooks.once("ready", async () => {
     registerHooks();
-    // Push flags for any already-loaded pairs (covers worlds opened pre-update)
+    if (!isDesignatedClient()) return;
+    // Covers worlds where the feat changed while the module was off
     for (const actor of game.actors) {
-      if (findLinkedHordes(actor).length > 0) {
-        syncDeathguardFlag(actor).catch((e) => logError("initial syncDeathguardFlag:", e));
+      try {
+        if (findLinkedHordes(actor).length) await syncDeathguardFlag(actor);
+      } catch (e) {
+        logError("initial syncDeathguardFlag:", e);
       }
     }
-    if (canvas?.scene) scheduleRecompute(canvas.scene);
+    scheduleReconcile();
   });
 }

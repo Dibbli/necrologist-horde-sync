@@ -6,7 +6,7 @@
   "url": "https://github.com/Dibbli/necrologist-horde-sync",
   "bugs": "https://github.com/Dibbli/necrologist-horde-sync/issues",
   "compatibility": {
-    "minimum": "11",
+    "minimum": "14",
     "verified": "14"
   },
   "authors": [

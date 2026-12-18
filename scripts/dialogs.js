@@ -7,10 +7,12 @@ import { escapeHtml } from "./utils.js";
 import { findLinkedSummoner } from "./effects.js";
 import { linkHorde, unlinkHorde } from "./sync.js";
 
+const { DialogV2 } = foundry.applications.api;
+
 /**
  * Show dialog to link a horde to a summoner
  */
-export function showLinkDialog() {
+export async function showLinkDialog() {
   const ownedCharacters = game.actors.filter(
     (a) => a.type === "character" && a.isOwner
   );
@@ -25,7 +27,6 @@ export function showLinkDialog() {
     .join("");
 
   const content = `
-    <form>
       <div class="form-group">
         <label>Summoner:</label>
         <select name="summonerId" style="width:100%">${characterOptions}</select>
@@ -51,49 +52,30 @@ export function showLinkDialog() {
           </label>
         </div>
       </div>
-    </form>
   `;
 
-  new Dialog({
-    title: "Link Horde to Summoner",
+  const data = await DialogV2.input({
+    window: { title: "Link Horde to Summoner" },
     content,
-    buttons: {
-      link: {
-        icon: '<i class="fas fa-link"></i>',
-        label: "Link",
-        callback: (html) => {
-          const summonerId = html.find('[name="summonerId"]').val();
-          const hordeId = html.find('[name="hordeId"]').val();
-          if (summonerId === hordeId) {
-            ui.notifications.warn("Summoner and Horde must be different characters.");
-            return;
-          }
-          const syncOptions = {
-            ac: html.find('[name="syncAC"]').is(':checked'),
-            saves: html.find('[name="syncSaves"]').is(':checked'),
-            skills: html.find('[name="syncSkills"]').is(':checked'),
-            hp: html.find('[name="syncHP"]').is(':checked'),
-          };
-          if (!syncOptions.ac && !syncOptions.saves && !syncOptions.skills && !syncOptions.hp) {
-            ui.notifications.warn("Please select at least one stat to sync.");
-            return;
-          }
-          linkHorde(summonerId, hordeId, syncOptions);
-        },
-      },
-      cancel: {
-        icon: '<i class="fas fa-times"></i>',
-        label: "Cancel",
-      },
-    },
-    default: "link",
-  }).render(true);
+    ok: { label: "Link", icon: "fa-solid fa-link" },
+  });
+  if (!data) return;
+  if (data.summonerId === data.hordeId) {
+    ui.notifications.warn("Summoner and Horde must be different characters.");
+    return;
+  }
+  const syncOptions = { ac: data.syncAC, saves: data.syncSaves, skills: data.syncSkills, hp: data.syncHP };
+  if (!Object.values(syncOptions).some(Boolean)) {
+    ui.notifications.warn("Please select at least one stat to sync.");
+    return;
+  }
+  await linkHorde(data.summonerId, data.hordeId, syncOptions);
 }
 
 /**
  * Show dialog to unlink a horde
  */
-export function showUnlinkDialog() {
+export async function showUnlinkDialog() {
   const linkedHordes = [];
   for (const actor of game.actors) {
     if (!actor.isOwner) continue;
@@ -117,31 +99,16 @@ export function showUnlinkDialog() {
     .join("");
 
   const content = `
-    <form>
       <div class="form-group">
         <label>Select Horde to Unlink:</label>
         <select name="hordeId" style="width:100%">${hordeOptions}</select>
       </div>
-    </form>
   `;
 
-  new Dialog({
-    title: "Unlink Horde",
+  const data = await DialogV2.input({
+    window: { title: "Unlink Horde" },
     content,
-    buttons: {
-      unlink: {
-        icon: '<i class="fas fa-unlink"></i>',
-        label: "Unlink",
-        callback: (html) => {
-          const hordeId = html.find('[name="hordeId"]').val();
-          unlinkHorde(hordeId);
-        },
-      },
-      cancel: {
-        icon: '<i class="fas fa-times"></i>',
-        label: "Cancel",
-      },
-    },
-    default: "unlink",
-  }).render(true);
+    ok: { label: "Unlink", icon: "fa-solid fa-unlink" },
+  });
+  if (data) await unlinkHorde(data.hordeId);
 }

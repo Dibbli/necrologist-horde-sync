@@ -72,3 +72,21 @@ export function canModifyActor(actor) {
   if (!actor) return false;
   return game.user?.isGM || actor.isOwner;
 }
+
+/**
+ * The one client that handles events any user can cause (token moves).
+ * @returns {boolean}
+ */
+export function isActiveGM() {
+  return game.users.activeGM?.isSelf === true;
+}
+
+/**
+ * The one client that runs world-load syncs. Falls back to every client when
+ * no GM is connected; callers still check ownership, so only owners write.
+ * @returns {boolean}
+ */
+export function isDesignatedClient() {
+  const gm = game.users.activeGM;
+  return gm ? gm.isSelf : true;
+}

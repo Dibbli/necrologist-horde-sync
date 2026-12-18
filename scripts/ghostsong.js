@@ -20,8 +20,9 @@ import {
   log,
   logError,
   canModifyActor,
+  isDesignatedClient,
 } from "./utils.js";
-import { findLinkedHordes, findLinkedSummoner, hasGhostsongFeat } from "./effects.js";
+import { findLinkedHordes, hasGhostsongFeat } from "./effects.js";
 
 const SETTING_HORDE_UUID = "spiritHordeEffectUuid";
 const SETTING_TOGGLE_UUID = "spiritHordeToggleEffectUuid";
@@ -149,8 +150,9 @@ function registerSettings() {
 
 function registerHooks() {
   // Feat add/remove on summoner → grant/remove both bundled effects
-  const onFeatChange = (item) => {
+  const onFeatChange = (item, _options, userId) => {
     try {
+      if (userId !== game.user.id) return;
       if (item?.type !== "feat") return;
       if (item.slug !== GHOSTSONG_FEAT_SLUG) return;
       const actor = item.parent;
@@ -166,9 +168,9 @@ function registerHooks() {
 
   // Summoner toggles the Spirit Horde Toggle → propagate to hordes.
   // The host can be a feat or effect, so gate on the flag rather than type.
-  Hooks.on("updateItem", (item, changes) => {
+  Hooks.on("updateItem", (item, changes, _options, userId) => {
     try {
-      if (!item) return;
+      if (userId !== game.user.id) return;
       if (item.getFlag?.(MODULE_ID, GHOSTSONG_TOGGLE_FLAG) !== true) return;
       const summoner = item.parent;
       if (!summoner) return;
@@ -186,11 +188,14 @@ function registerHooks() {
 
 export function initGhostsong() {
   registerSettings();
-  Hooks.once("ready", () => {
+  Hooks.once("ready", async () => {
     registerHooks();
+    if (!isDesignatedClient()) return;
     for (const actor of game.actors) {
-      if (findLinkedHordes(actor).length > 0) {
-        syncGhostsongGrants(actor).catch((e) => logError("initial syncGhostsongGrants:", e));
+      try {
+        if (findLinkedHordes(actor).length > 0) await syncGhostsongGrants(actor);
+      } catch (e) {
+        logError("initial syncGhostsongGrants:", e);
       }
     }
   });

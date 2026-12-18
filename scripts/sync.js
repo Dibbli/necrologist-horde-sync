@@ -54,12 +54,12 @@ export async function syncSummonerToHorde(summoner, horde) {
     await updateEffectModifiers(effect, modifiers, syncOptions);
     await setDeathguardFlag(horde, hasDeathguardFeat(summoner));
 
-    const updateData = { [`flags.${MODULE_ID}.lastSync`]: Date.now() };
     if (syncOptions.hp) {
-      updateData["system.attributes.hp.value"] = summoner.system.attributes?.hp?.value ?? 0;
-      updateData["system.attributes.hp.temp"] = summoner.system.attributes?.hp?.temp ?? 0;
+      await horde.update({
+        "system.attributes.hp.value": summoner.system.attributes?.hp?.value ?? 0,
+        "system.attributes.hp.temp": summoner.system.attributes?.hp?.temp ?? 0,
+      });
     }
-    await horde.update(updateData);
 
     log(`Sync complete: summoner -> horde "${horde.name}"`);
     return true;

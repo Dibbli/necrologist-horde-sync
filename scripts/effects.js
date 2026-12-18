@@ -314,6 +314,8 @@ export async function updateEffectModifiers(effect, modifiers, syncOptions = DEF
       rules.push({ key: "FlatModifier", selector: "hp", value: modifiers.hp, label: EFFECT_LABEL });
     }
 
+    // Every write re-prepares the horde and fires item hooks; skip no-ops
+    if (foundry.utils.equals(rules, effect._source.system.rules)) return true;
     await effect.update({ "system.rules": rules });
     return true;
   } catch (error) {
